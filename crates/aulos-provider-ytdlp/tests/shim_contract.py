@@ -895,6 +895,37 @@ def test_resolved_info_is_handed_to_the_download():
             check(not os.path.exists(handoff), f"stale={stale}: the saved info is single-use")
 
 
+def test_player_cache_keeps_the_newest_players():
+    print("preprocessed player cache")
+    with tempfile.TemporaryDirectory() as tmp:
+        section = os.path.join(tmp, "challenge-solver")
+        os.makedirs(section)
+        stamps = {
+            "lib.json": 0,
+            "player,3Ac.json": 1,
+            "player,3Aa.json": 2,
+            "player,3Af.json": 3,
+            "player,3Ab.json": 4,
+            "player,3Ae.json": 5,
+            "player,3Ad.json": 6,
+        }
+        for name, stamp in stamps.items():
+            path = os.path.join(section, name)
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write("{}")
+            os.utime(path, (1_000_000 + stamp, 1_000_000 + stamp))
+        code, frames, _, _ = run_job({
+            "v": 1, "protocol": 1, "mode": "extract", "url": "https://stub.test/watch/1",
+            "options": {"cachedir": tmp},
+        })
+        enabled = any("player cache is on" in (f.get("message") or "") for f in frames)
+        check(code == 0 and enabled, "the switch is on during the extraction")
+        left = set(os.listdir(section))
+        kept = {"player,3Ab.json", "player,3Ad.json", "player,3Ae.json", "player,3Af.json"}
+        check(left - {"lib.json"} == kept, f"the four newest players are kept, got {sorted(left)}")
+        check("lib.json" in left, "an unrelated cache file is left alone")
+
+
 def main():
     """Runs every check and returns a process exit code."""
     for test in (
@@ -920,6 +951,7 @@ def main():
         test_a_sidecar_the_operator_placed_elsewhere_is_left_alone,
         test_replay_is_byte_faithful,
         test_resolved_info_is_handed_to_the_download,
+        test_player_cache_keeps_the_newest_players,
     ):
         test()
     if failures:

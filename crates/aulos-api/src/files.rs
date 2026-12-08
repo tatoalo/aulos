@@ -103,6 +103,8 @@ const STATE_FILES: [&str; 6] = [
     "subscriptions.json",
 ];
 
+const RESOLVED_INFO_DIR: &str = ".resolved";
+
 /// The paths this route must never serve out of, canonicalised, for the root being served.
 ///
 /// The state directory can sit anywhere relative to the download root, and the two arrangements
@@ -120,11 +122,21 @@ const STATE_FILES: [&str; 6] = [
 /// Containment cannot help in either case — those paths really are inside — so the exclusion is by
 /// path, with the same `404` every other refusal gets (DESIGN §16.6).
 fn private_paths(state: &ApiState, root: &Path) -> Vec<PathBuf> {
-    private_paths_for(&state.cfg.paths.state, &state.cfg.db_path, root)
+    private_paths_for(
+        &state.cfg.paths.state,
+        &state.cfg.db_path,
+        &state.cfg.paths.temp,
+        root,
+    )
 }
 
-/// [`private_paths`] over its three inputs, so the layout rule is testable without an `ApiState`.
-fn private_paths_for(state_dir: &Path, db_path: &Path, root: &Path) -> Vec<PathBuf> {
+/// [`private_paths`] over its four inputs, so the layout rule is testable without an `ApiState`.
+fn private_paths_for(
+    state_dir: &Path,
+    db_path: &Path,
+    temp_dir: &Path,
+    root: &Path,
+) -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = Vec::with_capacity(2);
     push(&mut dirs, canonical(state_dir));
     // `AULOS_DB_PATH` defaults inside STATE_DIR but can be pointed anywhere, including at a second
@@ -150,6 +162,12 @@ fn private_paths_for(state_dir: &Path, db_path: &Path, root: &Path) -> Vec<PathB
         for suffix in ["", "-wal", "-shm", "-journal"] {
             push(&mut out, canonical(&parent.join(format!("{name}{suffix}"))));
         }
+    }
+    let temp = canonical(temp_dir);
+    if temp != root && temp.starts_with(root) {
+        push(&mut out, temp);
+    } else {
+        push(&mut out, canonical(&temp.join(RESOLVED_INFO_DIR)));
     }
     out
 }
@@ -593,6 +611,7 @@ mod tests {
         let private = private_paths_for(
             Path::new("/downloads/.metube"),
             Path::new("/downloads/.metube/aulos.db"),
+            Path::new("/downloads/.aulos-tmp"),
             root,
         );
         assert!(private.contains(&PathBuf::from("/downloads/.metube")));
@@ -618,6 +637,7 @@ mod tests {
         let private = private_paths_for(
             Path::new("/downloads"),
             Path::new("/downloads/aulos.db"),
+            Path::new("/downloads/.aulos-tmp"),
             root,
         );
         assert!(
@@ -648,7 +668,12 @@ mod tests {
     #[test]
     fn a_state_directory_above_the_root_does_not_hide_the_tree() {
         let root = Path::new("/data/downloads");
-        let private = private_paths_for(Path::new("/data"), Path::new("/data/aulos.db"), root);
+        let private = private_paths_for(
+            Path::new("/data"),
+            Path::new("/data/aulos.db"),
+            Path::new("/data/downloads/.aulos-tmp"),
+            root,
+        );
         assert!(!is_private(Path::new("/data/downloads/clip.mp4"), &private));
         assert!(is_private(Path::new("/data/aulos.db"), &private));
     }
@@ -660,6 +685,7 @@ mod tests {
         let private = private_paths_for(
             Path::new("/state"),
             Path::new("/downloads/db/aulos.db"),
+            Path::new("/downloads/.aulos-tmp"),
             root,
         );
         assert!(is_private(Path::new("/downloads/db/aulos.db"), &private));
@@ -668,6 +694,50 @@ mod tests {
             "a strict descendant"
         );
         assert!(!is_private(Path::new("/downloads/clip.mp4"), &private));
+    }
+
+    #[test]
+    fn a_nested_temp_directory_is_excluded_whole() {
+        let root = Path::new("/downloads");
+        let private = private_paths_for(
+            Path::new("/downloads/.metube"),
+            Path::new("/downloads/.metube/aulos.db"),
+            Path::new("/downloads/.aulos-tmp"),
+            root,
+        );
+        assert!(
+            !private.contains(&PathBuf::from("/downloads")),
+            "{private:?}"
+        );
+        for secret in [
+            "/downloads/.aulos-tmp",
+            "/downloads/.aulos-tmp/.resolved/01ABC.info.json",
+            "/downloads/.aulos-tmp/01ABC/video.mp4.part",
+        ] {
+            assert!(is_private(Path::new(secret), &private), "{secret}");
+        }
+        assert!(!is_private(Path::new("/downloads/A video.mp4"), &private));
+    }
+
+    #[test]
+    fn a_temp_directory_equal_to_the_root_excludes_only_resolved_info() {
+        let root = Path::new("/downloads");
+        let private = private_paths_for(
+            Path::new("/downloads/.metube"),
+            Path::new("/downloads/.metube/aulos.db"),
+            Path::new("/downloads"),
+            root,
+        );
+        assert!(
+            !private.contains(&PathBuf::from("/downloads")),
+            "{private:?}"
+        );
+        assert!(is_private(
+            Path::new("/downloads/.resolved/01ABC.info.json"),
+            &private
+        ));
+        assert!(!is_private(Path::new("/downloads/A video.mp4"), &private));
+        assert!(!is_private(Path::new("/downloads"), &private));
     }
 
     #[test]
