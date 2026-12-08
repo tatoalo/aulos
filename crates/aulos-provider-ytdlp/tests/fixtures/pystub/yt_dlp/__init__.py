@@ -126,6 +126,14 @@ class _StubUserPP:
         return [], info
 
 
+class _Cache:
+    def __init__(self, params):
+        self._params = params
+
+    def _get_root_dir(self):
+        return self._params.get("cachedir")
+
+
 class YoutubeDL:
     """The two methods the shim calls, plus the two helpers."""
 
@@ -136,6 +144,7 @@ class YoutubeDL:
         if not plugins.all_plugins_loaded.value:
             plugins.load_all_plugins()
         self.params = dict(params or {})
+        self.cache = _Cache(self.params)
         self.scenario = _scenario()
         # Upstream's own attribute name and shape: the shim splices its `after_move`
         # postprocessor into the head of this list, so the stub has to be `_pps`.
@@ -320,6 +329,11 @@ class YoutubeDL:
 
     def extract_info(self, url, download=False):
         """Returns the scenario's info dict, or a synthesised playlist / single video."""
+        if self.params.get("cachedir"):
+            from yt_dlp.extractor.youtube.jsc._builtin.ejs import EJSBaseJCP
+
+            if EJSBaseJCP._ENABLE_PREPROCESSED_PLAYER_CACHE:
+                self.report_warning("the preprocessed player cache is on")
         if "raise_extract" in self.scenario:
             _raise(self.scenario["raise_extract"])
         if "raise" in self.scenario:

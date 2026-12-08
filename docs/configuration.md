@@ -45,6 +45,9 @@ For video/mp4 jobs, Aulos sets `merge_output_format` to `mp4`. Other jobs retain
 value. Each yt-dlp item forces `noplaylist`; submit a playlist URL to resolve its entries into
 separate queue items.
 
+Aulos keeps the four most recent preprocessed YouTube players (about 5 MB each) in yt-dlp's cache
+directory, so repeat challenge solves are faster and lighter. `cachedir: false` turns that off.
+
 `GET api/v2/debug/options?item_id=<id>` shows the layered user options with source labels and
 redacted secrets. It does not include every option later derived by the provider or Python shim.
 
@@ -69,7 +72,7 @@ ownership changes. The mounted directories must already be writable.
 |---|---|---|
 | `DOWNLOAD_DIR` | `.` | Root for video, captions and thumbnails. The image default is `/downloads`. |
 | `AUDIO_DOWNLOAD_DIR` | `%%DOWNLOAD_DIR` | Root for audio downloads. |
-| `TEMP_DIR` | `%%DOWNLOAD_DIR/.aulos-tmp` | Per-job scratch files and short-lived resolved metadata (`.resolved/`). Keep on the download filesystem when possible. |
+| `TEMP_DIR` | `%%DOWNLOAD_DIR/.aulos-tmp` | Per-job scratch files and short-lived resolved metadata (`.resolved/`). Not served by the file routes; if it is the download root itself, only `.resolved/` is hidden. Keep on the download filesystem when possible. |
 | `DOWNLOAD_DIRS_INDEXABLE` | `false` | Enable JSON directory listings on file routes. |
 | `CUSTOM_DIRS` | `true` | Allow the request `folder` field and directory discovery. |
 | `CREATE_CUSTOM_DIRS` | `true` | Create missing custom directories. |

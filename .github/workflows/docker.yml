@@ -151,7 +151,7 @@ jobs:
           docker image inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$img" | grep -Fx "METUBE_VERSION=$IMAGE_VERSION"
           docker run --rm "$img" doctor
           docker run --rm --entrypoint python3 "$img" \
-            -c 'import brotli, Cryptodome, mutagen, websockets, yt_dlp_ejs, yt_dlp.networking._curlcffi'
+            -c 'import brotli, Cryptodome, mutagen, websockets, yt_dlp_ejs, yt_dlp.networking._curlcffi; from yt_dlp.extractor.youtube.jsc._builtin.ejs import EJSBaseJCP; assert EJSBaseJCP._ENABLE_PREPROCESSED_PLAYER_CACHE is False'
           # `deno run` waits for the solver lock; a second one must not start while it is held.
           docker run --rm --network none --entrypoint sh "$img" -c \
             'set -e; flock /usr/local/lib/deno/lock sleep 4 & sleep 1; s=$(date +%s)

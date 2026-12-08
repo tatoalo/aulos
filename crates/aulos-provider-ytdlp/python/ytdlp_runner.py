@@ -168,6 +168,7 @@ _MEDIA_POSTPROCESSORS = ("Merger", "FFmpegExtractAudio", "FFmpegVideoConvertor")
 
 RESOLVED_INFO_DIR = ".resolved"
 RESOLVED_INFO_MAX_AGE_S = 300
+PLAYER_CACHE_KEEP = 4
 
 
 class ShimError(Exception):
@@ -775,6 +776,23 @@ def resolved_info_is_fresh(path):
     return os.path.isfile(path) and age <= RESOLVED_INFO_MAX_AGE_S
 
 
+def enable_player_cache(ydl):
+    with contextlib.suppress(Exception):
+        from yt_dlp.extractor.youtube.jsc._builtin.ejs import EJSBaseJCP
+
+        EJSBaseJCP._ENABLE_PREPROCESSED_PLAYER_CACHE = True
+        directory = os.path.join(ydl.cache._get_root_dir(), EJSBaseJCP._CACHE_SECTION)
+        with os.scandir(directory) as entries:
+            players = [
+                (entry.stat().st_mtime, entry.path)
+                for entry in entries
+                if entry.name.startswith("player") and entry.is_file(follow_symlinks=False)
+            ]
+        for _, path in sorted(players, reverse=True)[PLAYER_CACHE_KEEP:]:
+            with contextlib.suppress(OSError):
+                os.remove(path)
+
+
 def run_extract(channel, job, options, policy):
     """Streams a resolution: ``resolved`` (containers only), ``entry``*, ``info``, ``result``."""
     import yt_dlp
@@ -799,6 +817,7 @@ def run_extract(channel, job, options, policy):
 
     url = job["url"]
     with yt_dlp.YoutubeDL(params) as ydl:
+        enable_player_cache(ydl)
         info = ydl.extract_info(url, download=False)
 
     if extract.get("strict_retry", True) and needs_strict_retry(info):
@@ -1363,6 +1382,7 @@ def run_download(channel, job, options, policy):
 
     try:
         with yt_dlp.YoutubeDL(params) as ydl:
+            enable_player_cache(ydl)
             # Not spliced into `postprocessors`: user postprocessors keep their own `when` (the
             # API default is `post_process`, i.e. before the move) and their own relative order
             # (DESIGN §9.2).
