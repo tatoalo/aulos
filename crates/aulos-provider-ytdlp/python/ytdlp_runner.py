@@ -166,6 +166,9 @@ _WS_RE = re.compile(r"\s+")
 _MEDIA_POSTPROCESSORS = ("Merger", "FFmpegExtractAudio", "FFmpegVideoConvertor")
 """Postprocessors whose ``finished`` hook nominates the primary artifact; last one wins."""
 
+RESOLVED_INFO_DIR = ".resolved"
+RESOLVED_INFO_MAX_AGE_S = 300
+
 
 class ShimError(Exception):
     """A job the shim refuses: bad JSON, an unknown mode, an unknown ``coerce`` name.
@@ -734,10 +737,51 @@ def needs_strict_retry(entry):
     return bool(entry.get("id") or entry.get("url") or entry.get("webpage_url"))
 
 
+def resolved_info_path(job, policy):
+    job_id = job.get("job_id")
+    if policy.temp_dir and isinstance(job_id, str) and re.fullmatch(r"[0-9A-Za-z_-]+", job_id):
+        return os.path.join(policy.temp_dir, RESOLVED_INFO_DIR, f"{job_id}.info.json")
+    return None
+
+
+def prune_stale_resolved_infos(directory):
+    cutoff = time.time() - 2 * RESOLVED_INFO_MAX_AGE_S
+    with contextlib.suppress(OSError), os.scandir(directory) as entries:
+        for entry in entries:
+            with contextlib.suppress(OSError):
+                if entry.is_file(follow_symlinks=False) and entry.stat().st_mtime < cutoff:
+                    os.remove(entry.path)
+
+
+def save_resolved_info(path, info):
+    import yt_dlp
+
+    partial = f"{path}.{os.getpid()}.tmp"
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(partial, "w", encoding="utf-8") as handle:
+            json.dump(yt_dlp.YoutubeDL.sanitize_info(info, True), handle)
+        os.replace(partial, path)
+    except (OSError, TypeError, ValueError):
+        with contextlib.suppress(OSError):
+            os.remove(partial)
+
+
+def resolved_info_is_fresh(path):
+    try:
+        age = time.time() - os.path.getmtime(path)
+    except OSError:
+        return False
+    return os.path.isfile(path) and age <= RESOLVED_INFO_MAX_AGE_S
+
+
 def run_extract(channel, job, options, policy):
     """Streams a resolution: ``resolved`` (containers only), ``entry``*, ``info``, ``result``."""
     import yt_dlp
 
+    resolved = resolved_info_path(job, policy)
+    if resolved is not None:
+        prune_stale_resolved_infos(os.path.dirname(resolved))
     extract = job.get("extract") or {}
     params = dict(options)
     # MeTube's own extraction keys are applied **after** the user options, so a preset cannot
@@ -806,6 +850,14 @@ def run_extract(channel, job, options, policy):
         )
         channel.emit("entry", index=1, entry=pick(info, ENTRY_KEYS), note=jsonable(info.get("msg")))
         channel.emit("info", entry=_root_info(info))
+        if (
+            resolved is not None
+            and etype == "video"
+            and not params.get("getcomments")
+            and info.get("live_status") not in ("is_live", "is_upcoming", "post_live")
+            and (info.get("formats") or info.get("url"))
+        ):
+            save_resolved_info(resolved, info)
 
     channel.emit("result", ok=True, count=count, truncated=truncated)
 
@@ -813,7 +865,7 @@ def run_extract(channel, job, options, policy):
 # Keys the ``info`` frame leaves out. Every one of them is per-format or per-caption data that
 # the server never reads back: the frame becomes the entry's ``state``, and the only things read
 # out of that are the playlist/channel fields for ``%(playlist_title)s`` (DESIGN §7.5) and the
-# hints; a download re-extracts from the URL, and the NFO hook reads the ``.info.json`` yt-dlp
+# hints; a download uses its saved info or the URL, and the NFO hook reads the ``.info.json`` yt-dlp
 # writes next to the file. They are also the whole of the frame's weight: ``formats`` is ~450 KB
 # for one YouTube video, and with ``writesubtitles`` on, yt-dlp expands ``automatic_captions`` to
 # every translation target — 183 languages × ~150 formats, 11 MB for a fifteen-minute clip —
@@ -1302,6 +1354,12 @@ def run_download(channel, job, options, policy):
     params.setdefault("no_color", True)
     if policy.subscription_download:
         params["match_filter"] = subscription_filter(params.get("match_filter"), job["url"])
+    resolved = resolved_info_path(job, policy)
+    reuse = (
+        resolved is not None
+        and policy.download_type != "captions"
+        and resolved_info_is_fresh(resolved)
+    )
 
     try:
         with yt_dlp.YoutubeDL(params) as ydl:
@@ -1309,11 +1367,18 @@ def run_download(channel, job, options, policy):
             # API default is `post_process`, i.e. before the move) and their own relative order
             # (DESIGN §9.2).
             install_sidecar_postprocessors(ydl)
-            retcode = ydl.download([job["url"]])
+            if reuse:
+                retcode = ydl.download_with_info_file(resolved)
+            else:
+                retcode = ydl.download([job["url"]])
     except Exception as exc:
         if run.live_status and not isinstance(exc, _EntryError):
             raise _LiveAware(exc, run.live_status) from exc
         raise
+    finally:
+        if resolved is not None:
+            with contextlib.suppress(OSError):
+                os.remove(resolved)
 
     channel.emit(
         "result",

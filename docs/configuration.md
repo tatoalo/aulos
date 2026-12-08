@@ -69,7 +69,7 @@ ownership changes. The mounted directories must already be writable.
 |---|---|---|
 | `DOWNLOAD_DIR` | `.` | Root for video, captions and thumbnails. The image default is `/downloads`. |
 | `AUDIO_DOWNLOAD_DIR` | `%%DOWNLOAD_DIR` | Root for audio downloads. |
-| `TEMP_DIR` | `%%DOWNLOAD_DIR/.aulos-tmp` | Per-job scratch files. Keep on the download filesystem when possible. |
+| `TEMP_DIR` | `%%DOWNLOAD_DIR/.aulos-tmp` | Per-job scratch files and short-lived resolved metadata (`.resolved/`). Keep on the download filesystem when possible. |
 | `DOWNLOAD_DIRS_INDEXABLE` | `false` | Enable JSON directory listings on file routes. |
 | `CUSTOM_DIRS` | `true` | Allow the request `folder` field and directory discovery. |
 | `CREATE_CUSTOM_DIRS` | `true` | Create missing custom directories. |

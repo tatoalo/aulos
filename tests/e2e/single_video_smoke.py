@@ -55,6 +55,8 @@ def run_single(source, mode):
                 api(base, "/api/v2/items/actions", {"action": "start", "ids": [item_id]})
                 wait_item(base, item_id, "finished")
         if mode in ("restart", "legacy", "truncated"):
+            for handoff in (root / "temp/.resolved").glob("*"):
+                handoff.unlink()
             if mode in ("legacy", "truncated"):
                 with sqlite3.connect(database) as db:
                     db.execute(
@@ -67,9 +69,12 @@ def run_single(source, mode):
                 wait_item(base, item_id, "finished")
         extraction = records(log)
         download_calls = [record for record in extraction if not record["flat"]]
-        assert download_calls, extraction
-        expected_url = original if mode in ("legacy", "truncated") else target
-        assert download_calls[0]["url"] == expected_url, download_calls
+        if mode in ("auto", "manual"):
+            assert not download_calls, extraction
+        else:
+            assert download_calls, extraction
+            expected_url = original if mode in ("legacy", "truncated") else target
+            assert download_calls[0]["url"] == expected_url, download_calls
         assert all(record["noplaylist"] is True for record in download_calls), download_calls
         assert sorted(path.name for path in downloads.iterdir() if path.is_file()) == [
             f"{mode}.mp4", f"{mode}.nfo"

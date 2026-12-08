@@ -159,7 +159,7 @@ class YoutubeDL:
         return False
 
     @staticmethod
-    def sanitize_info(info):
+    def sanitize_info(info, remove_private_keys=False):
         """Upstream strips unserialisable values; the stub's dicts are already clean."""
         return info
 
@@ -403,3 +403,9 @@ class YoutubeDL:
 
             time.sleep(sleep)
         return self.scenario.get("retcode", 0)
+
+    def download_with_info_file(self, info_filename):
+        with open(info_filename, "r", encoding="utf-8") as handle:
+            info = json.load(handle)
+        self.report_warning(f"loaded {info.get('id')} from the info file")
+        return self.download([info.get("webpage_url")])

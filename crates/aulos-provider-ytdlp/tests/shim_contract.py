@@ -282,7 +282,7 @@ def test_info_frame_drops_the_format_tables():
 
     With ``writesubtitles`` on, yt-dlp expands ``automatic_captions`` to every translation
     target — 11 MB for one YouTube video — which is more than the 8 MiB line cap, and nothing
-    on the server reads those tables back (the download re-extracts them from the URL).
+    on the server reads those tables back (the download reads its saved info or the URL).
     """
     print("info frame")
     captions = {
@@ -876,6 +876,25 @@ def test_subscription_shorts_are_blocked_before_writing_media():
         check(any(f.get("entry", {}).get("media_type") == "short" for f in frames), "Short metadata reaches the subscription checker")
 
 
+def test_resolved_info_is_handed_to_the_download():
+    print("resolved info handoff")
+    with tempfile.TemporaryDirectory() as tmp:
+        handoff = os.path.join(tmp, ".resolved", "01HANDOFF.info.json")
+        job = {
+            "v": 1, "protocol": 1, "job_id": "01HANDOFF", "url": "https://stub.test/watch/1",
+            "policy": {"download_dir": tmp, "temp_dir": tmp},
+        }
+        for stale in (False, True):
+            code, _, _, _ = run_job(dict(job, mode="extract"))
+            check(code == 0 and os.path.isfile(handoff), f"stale={stale}: extract saves the info")
+            if stale:
+                os.utime(handoff, (0, 0))
+            code, frames, _, _ = run_job(dict(job, mode="download"))
+            loaded = any("from the info file" in (f.get("message") or "") for f in frames)
+            check(code == 0 and loaded != stale, f"stale={stale}: download loads only fresh info")
+            check(not os.path.exists(handoff), f"stale={stale}: the saved info is single-use")
+
+
 def main():
     """Runs every check and returns a process exit code."""
     for test in (
@@ -900,6 +919,7 @@ def main():
         test_a_transient_file_never_leaves_the_scratch_directory,
         test_a_sidecar_the_operator_placed_elsewhere_is_left_alone,
         test_replay_is_byte_faithful,
+        test_resolved_info_is_handed_to_the_download,
     ):
         test()
     if failures:
