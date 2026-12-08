@@ -245,7 +245,7 @@ impl ExtractOpts {
 /// hand it to [`crate::RunnerHandle::run`].
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Job {
-    /// The item id, echoed in the child's log span. Not interpreted by the shim.
+    /// The item id, echoed in the child's log span. The shim names its saved info file after it.
     pub job_id: String,
     /// Which of the four things to do.
     pub mode: Mode,
