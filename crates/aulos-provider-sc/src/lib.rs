@@ -20,7 +20,7 @@
 //! | the one advisory "Source" catalog entry | [`catalog`] |
 //! | the [`Provider`](aulos_provider::provider::Provider) implementation | [`provider`] |
 //! | output naming, the sidecar, engine selection and the ffmpeg retry | [`engines`] |
-//! | the `N_m3u8DL-RE` engine, argv-identical to legacy | [`nm3u8dl`] |
+//! | the `N_m3u8DL-RE` engine, legacy's argv plus `--drop-subtitle all` | [`nm3u8dl`] |
 //! | the ffmpeg engine and the `ffprobe` duration probe | [`ffmpeg`] |
 //! | the gapless natural-order segment mux | [`mux`] |
 //! | the ANSI repaint parser and the ffmpeg progress reader | [`progress`] |

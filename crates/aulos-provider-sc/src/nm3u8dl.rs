@@ -1,4 +1,4 @@
-//! The `N_m3u8DL-RE` engine (DESIGN §10.5), argv-identical to legacy `app/ytdl.py:700-843`.
+//! The `N_m3u8DL-RE` engine (DESIGN §10.5), ported from legacy `app/ytdl.py:700-843`.
 //!
 //! The tool is a .NET HLS downloader that fetches segments in parallel and muxes them with ffmpeg
 //! when it is done. Three things about driving it are not obvious:
@@ -31,7 +31,7 @@ pub const TOOL: &str = "N_m3u8DL-RE";
 /// How many output lines the error tail keeps (legacy `output_lines[-30:]`).
 const TAIL_LINES: usize = 30;
 
-/// The argv, byte-identical to legacy's `nm3u8_cmd` (`app/ytdl.py:703-724`).
+/// The argv: legacy's `nm3u8_cmd` (`app/ytdl.py:703-724`) plus `--drop-subtitle all`.
 ///
 /// The header trio is looked up by name rather than taken in [`StreamTarget::headers`] order,
 /// because legacy emitted `User-Agent`, `Referer`, `Origin` in *that* order while the target
@@ -49,6 +49,8 @@ pub fn nm3u8_spec(cfg: &EngineCfg, names: &OutputNames, tmp: &Path, t: &StreamTa
         .arg("--thread-count")
         .arg(cfg.thread_count.to_string())
         .arg("--auto-select")
+        .arg("--drop-subtitle")
+        .arg("all")
         .arg("--del-after-done")
         .arg("--no-log")
         .arg("--mux-after-done")
@@ -347,7 +349,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_argv_is_the_legacy_argv_string_for_string() {
+    async fn the_argv_is_the_legacy_argv_plus_drop_subtitle() {
         let f = EngineFixture::new().await;
         let ctx = f.ctx();
         let names = OutputNames::plan(&f.cfg, &ctx, Some(&f.state)).expect("names");
@@ -367,6 +369,8 @@ mod tests {
             "--thread-count".to_owned(),
             "16".to_owned(),
             "--auto-select".to_owned(),
+            "--drop-subtitle".to_owned(),
+            "all".to_owned(),
             "--del-after-done".to_owned(),
             "--no-log".to_owned(),
             "--mux-after-done".to_owned(),
