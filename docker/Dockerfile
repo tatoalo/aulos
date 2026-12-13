@@ -57,7 +57,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 # ---------- runtime ----------
 FROM debian:${RUNTIME_DEBIAN}-slim
 ARG TARGETARCH
-ARG YTDLP_VERSION=2026.12.09.164725
+ARG YTDLP_VERSION=2026.12.13.115726
 ARG BGUTIL_TAG=v0.8.1
 ARG NM3U8DL_VERSION=v0.5.1-beta
 ARG NM3U8DL_BUILD=20251029
