@@ -581,9 +581,8 @@ async fn the_reachable_skip_reasons_are_all_produced() {
         // `auto_start` so the row reaches the scheduler, PROTOCOL §4.2); `not_startable` now
         // needs a running item and has its own test below.
         //
-        // `not_cancelable` is deliberately absent: the engine's cancel is idempotent from every
-        // state (DESIGN §8.7), so no request can produce it. It stays in the closed wire enum
-        // because PROTOCOL §4.2 documents it.
+        // Cancel returns `already_terminal` for finished or failed items. The wire enum
+        // reserves `not_cancelable`, but no current state produces it.
         let rig = Rig::builder(prefix)
             .without_default_providers()
             .provider(Arc::new(ytdlp_like()))
@@ -644,13 +643,20 @@ async fn the_reachable_skip_reasons_are_all_produced() {
 
         let finished = rig.add("https://example.test/a").await; // ytdlp_like is the catch-all; fake.test would hit slow_resolve
         rig.until_status(&finished, "finished").await;
-        let (_, body) = rig
-            .post(
-                "api/v2/items/actions",
-                &json!({ "action": "start", "ids": [finished] }),
-            )
-            .await;
-        assert_eq!(body["skipped"][0]["reason"], "already_terminal", "{body}");
+        for action in ["start", "cancel"] {
+            let (_, body) = rig
+                .post(
+                    "api/v2/items/actions",
+                    &json!({ "action": action, "ids": [finished] }),
+                )
+                .await;
+            assert_eq!(body["applied"], json!([]), "{action}: {body}");
+            assert_eq!(
+                body["skipped"],
+                json!([{ "id": finished, "reason": "already_terminal" }]),
+                "{action}: {body}"
+            );
+        }
     })
     .await;
 }

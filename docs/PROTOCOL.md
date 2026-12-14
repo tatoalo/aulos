@@ -304,7 +304,8 @@ The `202` response contains:
 | `duplicates` | array | Objects with `url` and `existing_id`. |
 | `warnings` | array of strings | Ignored request fields and other validation warnings. |
 
-The default dedupe mode returns an existing active item with the same URL and selection.
+The default dedupe mode returns an existing active item or group with the same URL and selection.
+This includes parked playlists. A terminal row does not prevent a new add.
 An entirely deduplicated batch has an empty `ids` array. `strict` mode can return `409`.
 
 The accepted row is persisted before acknowledgment. Its published snapshot and `added` event
@@ -325,7 +326,7 @@ ID belongs in device registration. Other clients use `source.kind=api_v2`.
 |---|---|
 | `start` | Start queued/resolving work; retry failed or canceled work. Finished items are skipped. |
 | `pause` | Stop and park eligible work, keeping partial files. Resolving and terminal items are skipped. |
-| `cancel` | Stop eligible work, remove scratch files and mark canceled. |
+| `cancel` | Stop eligible work, remove scratch files and mark canceled. Canceling a group stops further expansion and cancels its active children. |
 | `retry` | Requeue an eligible failed or canceled item and increase its attempt count. |
 | `delete` | Remove the record, canceling active work first. Optionally remove its files. |
 
@@ -333,6 +334,8 @@ For delete, `delete_file` overrides `DELETE_FILE_ON_TRASHCAN`. Send an explicit 
 files. Deleting a group deletes its children. Archived history IDs remain valid action targets.
 
 The `200` response has `applied` IDs, `skipped` objects with `id` and `reason`, and `seq`.
+Repeating `cancel` on a canceled row returns its ID in `applied`. For `finished` and `error` rows,
+`cancel` returns the ID in `skipped` with reason `already_terminal`.
 Skip reasons are `not_found`, `already_terminal`, `not_cancelable`, `not_startable`,
 `not_retryable` and `not_pausable`.
 

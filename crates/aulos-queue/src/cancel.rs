@@ -213,19 +213,25 @@ impl Engine {
     /// [`crate::EngineCmd::Cancel`] (DESIGN §8.7).
     pub(crate) async fn handle_cancel(&mut self, ids: Vec<ItemId>) -> ActionsResult {
         let mut result = ActionsResult::default();
+        // Stop expansion before cascading. Children are processed first and can roll the
+        // group up to a terminal status, in which case it never goes through cancel_one.
+        for id in &ids {
+            self.expansions.remove(id);
+        }
         for id in self.expand_targets(ids, &mut result).await {
             let Some(item) = self.row(id).await else {
                 result.skip(id, SkipReason::NotFound);
                 continue;
             };
-            if item.status.is_terminal() {
-                // Idempotent: a cancelled item cancels again with an ok ack.
-                result.applied.push(id);
-                continue;
+            match item.status {
+                Status::Canceled => result.applied.push(id),
+                Status::Finished | Status::Error => result.skip(id, SkipReason::AlreadyTerminal),
+                _ => {
+                    self.cancel_one(id).await;
+                    result.applied.push(id);
+                    self.sync_group_of(id).await;
+                }
             }
-            self.cancel_one(id).await;
-            result.applied.push(id);
-            self.sync_group_of(id).await;
         }
         self.schedule().await;
         result
