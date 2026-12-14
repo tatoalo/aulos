@@ -5,6 +5,8 @@
 //! allocator, `tokio::time::pause()` for the cadence, and no network anywhere.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+mod support;
+
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -153,9 +155,13 @@ impl Rig {
         let router_task = router.spawn();
 
         let (progress, progress_rx) = mpsc::channel::<ProgressMsg>(1_024);
+        let mut registry = Registry::new();
+        if !seed.is_empty() {
+            registry.register(Arc::new(support::hanging()));
+        }
         let (mut engine, handle) = Engine::new(
             store.clone(),
-            Arc::new(RwLock::new(Registry::new())),
+            Arc::new(RwLock::new(registry)),
             Arc::clone(&cfg),
             Arc::new(ArcSwap::from_pointee(YtdlOptions::empty())),
             Arc::clone(&clock),
@@ -403,6 +409,7 @@ async fn a_terminal_transition_produces_completed_then_removal_produces_removed(
 #[tokio::test]
 async fn a_stage_message_is_forwarded_to_the_engine_and_comes_back_as_a_delta() {
     let mut parked = row(Status::Queued, 1);
+    parked.provider = Some(support::pid("fake"));
     parked.auto_start = false;
     let id = parked.id;
     let mut rig = Rig::seeded(&[("AULOS_WS_BATCH_MS", "50")], vec![parked]).await;
@@ -415,11 +422,25 @@ async fn a_stage_message_is_forwarded_to_the_engine_and_comes_back_as_a_delta() 
     assert_eq!(body["items"][0]["status"], "queued");
     assert_eq!(body["items"][0]["auto_start"], false);
 
+    // Only a running job owns its stage. Wait for the fake provider to reach its hang
+    // before delivering the next stage through the aggregator.
+    let started = rig
+        .engine
+        .actions(aulos_queue::Action::Start, vec![id], None)
+        .await;
+    assert_eq!(started.applied, vec![id]);
+    loop {
+        let (_, _, body) = rig.next_frame(start).await;
+        if body["items"][0]["status"] == "downloading" {
+            break;
+        }
+    }
+
     rig.progress
         .send(ProgressMsg::Stage {
             id,
-            stage: aulos_provider::Stage::Preparing,
-            msg: Some("Preparing".into()),
+            stage: aulos_provider::Stage::Postprocessing,
+            msg: Some("Merging formats".into()),
         })
         .await
         .unwrap();
@@ -427,8 +448,8 @@ async fn a_stage_message_is_forwarded_to_the_engine_and_comes_back_as_a_delta() 
     let (kind, _, body) = rig.next_frame(start).await;
     assert_eq!(kind, FrameKind::Delta, "the stage arrives as a patch");
     assert_eq!(body["items"][0]["id"], id.to_string());
-    assert_eq!(body["items"][0]["status"], "preparing");
-    assert_eq!(body["items"][0]["msg"], "Preparing");
+    assert_eq!(body["items"][0]["status"], "postprocessing");
+    assert_eq!(body["items"][0]["msg"], "Merging formats");
     assert!(
         body["items"][0].get("percent").is_none(),
         "nothing numeric moved, so no numeric key is on the wire"
@@ -436,9 +457,9 @@ async fn a_stage_message_is_forwarded_to_the_engine_and_comes_back_as_a_delta() 
 
     // And it is persisted, which is why it went through the engine at all.
     let persisted = rig.store.item(id).await.unwrap().expect("the row");
-    assert_eq!(persisted.status, Status::Preparing);
-    assert_eq!(persisted.msg.as_deref(), Some("Preparing"));
-    assert_eq!(rig.state.load().items[0].status, Status::Preparing);
+    assert_eq!(persisted.status, Status::Postprocessing);
+    assert_eq!(persisted.msg.as_deref(), Some("Merging formats"));
+    assert_eq!(rig.state.load().items[0].status, Status::Postprocessing);
 }
 
 /// DESIGN §4.7/§8.11: the aggregator bumps the per-job heartbeat on **every** progress frame it

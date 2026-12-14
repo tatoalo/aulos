@@ -978,7 +978,9 @@ impl Engine {
         let Some(item) = self.cached(group) else {
             return;
         };
-        if item.status == rolled {
+        // An empty accumulator means queued before the first batch. Once the last child
+        // expires, keep the terminal outcome so the empty group cannot block a fresh add.
+        if item.status == rolled || (item.status.is_terminal() && acc.children() == 0) {
             // Still republish so the aggregator re-diffs the group's counters and percent.
             self.publish_changed(group, item.status, item.status).await;
             return;
@@ -1358,8 +1360,7 @@ pub(crate) fn map_port_error(e: StoreError) -> aulos_core::PortError {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
-    //! Unit tests for the parts of the engine's own bookkeeping an integration test cannot see:
-    //! the bounded done window and the dedupe index behind it (DESIGN §15.5).
+    //! Drive command handlers directly to control message order and inspect engine bookkeeping.
 
     use aulos_core::config::{RawEnv, load};
     use aulos_core::{EventRouter, SystemClock};
@@ -1404,6 +1405,90 @@ mod tests {
         let id = item.id;
         engine.items.insert(id, Arc::new(item));
         id
+    }
+
+    async fn persist(engine: &mut Engine, item: Item) -> ItemId {
+        engine
+            .store
+            .write(
+                vec![WriteOp::InsertItems {
+                    items: vec![item.clone()],
+                }],
+                Durability::Sync,
+            )
+            .await
+            .unwrap();
+        engine.cache_insert(item).id
+    }
+
+    #[tokio::test]
+    async fn a_late_stage_cannot_restart_a_paused_job_after_slot_release() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut engine, _router) = engine(dir.path(), &[]);
+        let id = persist(&mut engine, row(Status::Downloading, 1)).await;
+        engine.running.insert(
+            id,
+            RunSlot {
+                cancel: CancellationToken::new(),
+                watchdog: None,
+                slot: None,
+                settled: None,
+            },
+        );
+
+        assert_eq!(engine.handle_pause(vec![id]).await.applied, vec![id]);
+        engine
+            .handle_failed(id, aulos_provider::ProviderError::Canceled)
+            .await;
+        assert!(!engine.running.contains_key(&id));
+        engine
+            .handle_stage(id, aulos_provider::Stage::Downloading, Some("late".into()))
+            .await;
+
+        let parked = engine.store.item(id).await.unwrap().unwrap();
+        assert_eq!(parked.status, Status::Queued);
+        assert!(!parked.auto_start);
+        assert_eq!(parked.msg.as_deref(), Some(crate::cancel::PAUSED_MSG));
+    }
+
+    #[tokio::test]
+    async fn cancel_between_playlist_batches_stops_the_deferred_expansion() {
+        use crate::cmd::{CHILD_BATCH, ResolveMeta};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut engine, router) = engine(dir.path(), &[]);
+        let _router = router.spawn();
+        let mut parent = row(Status::Resolving, engine.store.next_ord());
+        parent.auto_start = false;
+        let entries = (0..=CHILD_BATCH)
+            .map(|n| MediaEntry::video(n.to_string(), "clip", parent.url.clone()))
+            .collect();
+        let group = persist(&mut engine, parent).await;
+        let meta = ResolveMeta {
+            generation: 1,
+            epoch: engine.cancel_epoch,
+            depth: 0,
+            fell_through: false,
+            provider: ProviderId::parse("fake").unwrap(),
+            runner_up: None,
+            seen: Vec::new(),
+        };
+        engine.handle_resolved(group, Ok(entries), meta).await;
+        assert_eq!(engine.expansions[&group].remaining.len(), 1);
+
+        // The last child rolls the parent up to canceled before the cascade reaches it.
+        let result = engine.handle_cancel(vec![group]).await;
+        assert!(result.applied.contains(&group));
+        engine.handle_expand_next(group).await;
+
+        let rows = engine
+            .store
+            .items(aulos_store::ItemFilter::default())
+            .await
+            .unwrap()
+            .rows;
+        assert_eq!(rows.len(), CHILD_BATCH + 1, "no late children");
+        assert!(rows.iter().all(|item| item.status == Status::Canceled));
     }
 
     /// A terminal group is held back only while its children are cached, and then goes too.

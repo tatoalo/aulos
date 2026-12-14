@@ -9,7 +9,7 @@ use std::sync::Arc;
 use aulos_core::{AddReason, DomainEvent, ErrorCode, Kind, Status};
 use aulos_provider::fake::{FakeProvider, Step, Timeline};
 use aulos_provider::{Match, Provider};
-use aulos_queue::CancelScope;
+use aulos_queue::{Action, CancelScope};
 use support::{Harness, expanding, fake, request};
 
 #[tokio::test]
@@ -80,6 +80,33 @@ async fn a_playlist_is_promoted_in_place_keeping_its_id_and_ord() {
         added[1].0[0], id,
         "the group view leads the expansion frame"
     );
+}
+
+#[tokio::test]
+async fn a_parked_playlist_dedupes_until_terminal_even_across_restart() {
+    let h = Harness::builder()
+        .provider(Arc::new(expanding(2)))
+        .build()
+        .await;
+    let mut req = request("https://fake.test/playlist/parked");
+    req.auto_start = false;
+    let group = h.add_request(req.clone()).await.unwrap().ids[0];
+    let rows = h.until_all("both children", |rows| rows.len() == 3).await;
+    let recovered = Harness::builder().seed(rows).build().await;
+
+    for queue in [&h, &recovered] {
+        let again = queue.add_request(req.clone()).await.unwrap();
+        assert!(again.ids.is_empty(), "{again:?}");
+        assert_eq!(again.duplicates.len(), 1);
+        assert_eq!(again.duplicates[0].existing_id, group);
+        assert_eq!(queue.rows().await.len(), 3);
+    }
+
+    h.handle.actions(Action::Cancel, vec![group], None).await;
+    h.until_status(group, Status::Canceled).await;
+    let fresh = h.add_request(req).await.unwrap();
+    assert!(fresh.duplicates.is_empty());
+    assert_ne!(fresh.ids[0], group);
 }
 
 #[tokio::test]

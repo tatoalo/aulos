@@ -126,39 +126,25 @@ impl Engine {
 
     /// [`EngineCmd::Stage`]: a provider's stage transition, persisted (DESIGN §15.1).
     ///
-    /// Three states refuse the write, and all three are the same rule — *the provider no longer
-    /// owns this row*. `ProgressMsg::Stage` travels provider → aggregator → engine while
-    /// `EngineCmd::Finished` travels provider → engine, so a frame the provider emitted before it
-    /// finished can be handled **after** the outcome was: yt-dlp's last postprocessor line
-    /// (`"MoveFiles…"`, DESIGN §9.5) is the one that races. Refused it is a dropped cosmetic
-    /// frame; accepted it would rewrite `msg` — or `status` — on a row whose outcome is decided.
+    /// Stage frames pass through the aggregator while the job reports its outcome directly.
+    /// Only a live, unsettled job can change the stage. A pause or cancel settles the slot
+    /// immediately, then [`Engine::release_job`] removes it. A delayed frame must be ignored
+    /// on both sides of that removal, or it can move a parked row back to `downloading`.
     ///
-    /// - **terminal** — the row is finished, errored or cancelled and DESIGN §4.2 has no edge out.
-    /// - **settled** — the engine wrote the outcome itself (a cancel or a pause) and the job is in
-    ///   its `killpg` grace window ([`Engine::release_job`]).
-    /// - **awaiting hooks** — the download is over and the pre-terminal phase owns the row's
-    ///   `msg`, `status` and `phase` until `HooksFinished` (DESIGN §13). Without this arm a late
-    ///   frame overwrites the hook's label mid-run, and a late `downloading` frame would drag a
-    ///   row that is genuinely postprocessing back to `downloading`.
-    ///
-    /// A frame that would move the row **backwards** along `preparing → downloading →
-    /// postprocessing` is a fourth case, and a milder one: the provider still owns the row, the
-    /// frame is simply behind it. yt-dlp produces these whenever a postprocessor of its own runs
-    /// before the first byte (DESIGN §9.5), and handing the backwards edge to
-    /// [`Engine::write_status`] made a perfectly healthy download log
-    /// `refused an illegal transition` at WARN. The line it carries is still the newest thing the
-    /// provider has said about this job, so it is written onto the status the row already has.
+    /// A live job can report stages out of order when yt-dlp runs a postprocessor before
+    /// the first byte (DESIGN §9.5). Keep the latest message without moving backwards along
+    /// `preparing → downloading → postprocessing`.
     pub(crate) async fn handle_stage(&mut self, id: ItemId, stage: Stage, msg: Option<Box<str>>) {
-        self.beats.frame(id, self.clock.now_ms());
         let Some(item) = self.cached(id) else {
             return;
         };
         if item.status.is_terminal()
-            || self.running.get(&id).is_some_and(|r| r.settled.is_some())
+            || self.running.get(&id).is_none_or(|r| r.settled.is_some())
             || self.pending_hooks.contains_key(&id)
         {
             return;
         }
+        self.beats.frame(id, self.clock.now_ms());
         let patch = msg.map_or(FieldUpdate::Keep, FieldUpdate::Set);
         let mut to = stage.status();
         if let (Some(want), Some(have)) = (happy_path_rank(to), happy_path_rank(item.status))

@@ -73,6 +73,10 @@ async fn cancel_from_queued() {
     h.until_status(id, Status::Queued).await;
     h.handle.actions(Action::Cancel, vec![id], None).await;
     h.until_status(id, Status::Canceled).await;
+
+    let again = h.handle.actions(Action::Cancel, vec![id], None).await;
+    assert_eq!(again.applied, vec![id]);
+    assert!(again.skipped.is_empty());
 }
 
 #[tokio::test]
@@ -199,20 +203,24 @@ async fn cancel_from_preparing_and_from_postprocessing() {
 }
 
 #[tokio::test]
-async fn cancel_is_idempotent_and_a_no_op_on_a_terminal_item() {
-    let h = Harness::new().await;
-    let id = h.add("https://fake.test/watch/done").await;
-    h.until_status(id, Status::Finished).await;
-    for _ in 0..3 {
+async fn cancel_skips_finished_and_failed_items() {
+    for (provider, status) in [
+        (support::fake(), Status::Finished),
+        (failing("unavailable"), Status::Error),
+    ] {
+        let h = Harness::builder()
+            .provider(Arc::new(provider))
+            .build()
+            .await;
+        let id = h.add("https://fake.test/watch/done").await;
+        h.until_status(id, status).await;
         let result = h.handle.actions(Action::Cancel, vec![id], None).await;
-        assert_eq!(result.applied, vec![id], "ack ok, idempotent");
-        assert!(result.skipped.is_empty());
+        assert!(result.applied.is_empty(), "{status}: {result:?}");
+        assert_eq!(result.skipped.len(), 1);
+        assert_eq!(result.skipped[0].id, id);
+        assert_eq!(result.skipped[0].reason, SkipReason::AlreadyTerminal);
+        assert_eq!(h.item(id).await.unwrap().status, status);
     }
-    assert_eq!(
-        h.item(id).await.unwrap().status,
-        Status::Finished,
-        "a terminal item is untouched"
-    );
 }
 
 #[tokio::test]
@@ -726,6 +734,29 @@ async fn the_auto_clear_sweeper_covers_rows_outside_the_memory_window() {
 }
 
 #[tokio::test]
+async fn expiring_the_last_child_does_not_requeue_a_finished_playlist() {
+    let h = Harness::builder()
+        .provider(Arc::new(expanding(2)))
+        .env("CLEAR_COMPLETED_AFTER", "60")
+        .build()
+        .await;
+    let url = "https://fake.test/playlist/expire";
+    let group = h.add(url).await;
+    h.until_status(group, Status::Finished).await;
+    h.until_all("both children armed", |rows| {
+        rows.iter().filter(|r| r.clear_after.is_some()).count() == 2
+    })
+    .await;
+
+    h.advance(Duration::from_secs(61)).await;
+    h.until_all("children swept", |rows| rows.len() == 1).await;
+    let fresh = h.add_request(request(url)).await.unwrap();
+    assert!(fresh.duplicates.is_empty(), "{fresh:?}");
+    assert_ne!(fresh.ids[0], group);
+    assert_eq!(h.item(group).await.unwrap().status, Status::Finished);
+}
+
+#[tokio::test]
 async fn clear_after_is_not_armed_for_a_cancelled_item() {
     let h = Harness::builder()
         .env("CLEAR_COMPLETED_AFTER", "60")
@@ -972,9 +1003,10 @@ async fn an_action_on_an_evicted_row_does_not_disturb_the_done_window() {
     assert_eq!(refused.skipped[0].reason, SkipReason::NotPausable);
     let rows = h.rows().await;
     assert_eq!(rows.len(), 2, "both rows are still there");
-    // And a cancel of an already-terminal row is still the idempotent ack of PROTOCOL §4.2.
+    // The same skip as a finished row still in memory.
     let cancel = h.handle.actions(Action::Cancel, vec![old], None).await;
-    assert_eq!(cancel.applied, vec![old]);
+    assert!(cancel.applied.is_empty());
+    assert_eq!(cancel.skipped[0].reason, SkipReason::AlreadyTerminal);
 }
 
 // ---------------------------------------------------------------------------

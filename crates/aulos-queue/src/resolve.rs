@@ -370,6 +370,8 @@ impl Engine {
             return;
         }
 
+        // Keep the original URL and selection in the dedupe index. The group remains a
+        // live add until its children roll it up to a terminal status.
         self.patch(id, |item| {
             item.kind = Kind::Group;
             item.provider = Some(provider.clone());
@@ -380,9 +382,6 @@ impl Engine {
             item.error = None;
         });
         self.groups.insert(id, GroupAcc::new(total));
-        // A group never downloads, so it holds no dedupe entry: re-adding the same playlist URL
-        // while it is expanding is a legitimate second add of whatever it resolves to now.
-        self.dedupe.retain(|_, v| *v != id);
 
         self.expansions.insert(
             id,
