@@ -218,8 +218,10 @@ test('a delta patches the row in place and never replaces the element', withMock
   await open(page, mock);
   const row = page.locator(`.row[data-id="${IDS.dl}"]`);
   const before = await row.elementHandle();
-  const width0 = await row.locator('.bar .fill').first().evaluate((e) => e.style.width);
-  const rest0 = await row.locator('.rest').textContent();
+  const { width0, rest0 } = await row.evaluate((el) => ({
+    width0: el.querySelector('.bar .fill').style.width,
+    rest0: el.querySelector('.rest').textContent,
+  }));
 
   await page.waitForFunction(
     ([id, w]) => document.querySelector(`.row[data-id="${id}"] .fill`).style.width !== w,
