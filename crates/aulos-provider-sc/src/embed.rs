@@ -80,7 +80,9 @@ pub fn first_iframe_src(html: &str, page_url: &Url) -> Option<Url> {
 /// transport can produce. A non-2xx is **not** raised, matching legacy, which parsed the body of
 /// whatever came back (`streamingcommunity.py:148-150`).
 pub async fn embed_iframe(http: &dyn ScHttp, embed_url: &Url) -> Result<Url, ScError> {
-    let res = http.get(ScReq::get(embed_url.clone())).await?;
+    let res = http
+        .get(ScReq::get(embed_url.clone()).header("sec-fetch-dest", "iframe"))
+        .await?;
     first_iframe_src(&res.body, &res.url).ok_or_else(|| ScError::NoIframe {
         url: embed_url.to_string(),
     })
@@ -97,10 +99,14 @@ pub async fn stream_from_iframe(
     site_base: &Url,
 ) -> Result<StreamParams, ScError> {
     let res = http
-        .get(ScReq::get(iframe.clone()).header(
-            "Referer",
-            format!("{}/", site_base.origin().ascii_serialization()),
-        ))
+        .get(
+            ScReq::get(iframe.clone())
+                .header(
+                    "Referer",
+                    format!("{}/", site_base.origin().ascii_serialization()),
+                )
+                .header("sec-fetch-dest", "iframe"),
+        )
         .await?;
     match res.status {
         403 => return Err(ScError::EmbedForbidden),
@@ -562,6 +568,14 @@ mod tests {
         assert!(
             http.headers_for(iframe.as_str())
                 .contains(&("Referer".to_owned(), "https://sc.test/".to_owned()))
+        );
+        assert!(
+            http.headers_for(iframe.as_str())
+                .contains(&("sec-fetch-dest".to_owned(), "iframe".to_owned()))
+        );
+        assert!(
+            http.headers_for("https://sc.test/embed/1")
+                .contains(&("sec-fetch-dest".to_owned(), "iframe".to_owned()))
         );
     }
 
