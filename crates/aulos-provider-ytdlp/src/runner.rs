@@ -56,8 +56,8 @@ use url::Url;
 
 use crate::errmap;
 use crate::frames::{
-    Body, ByeFrame, EntryFrame, ErrorFrame, Frame, Hello, MAX_LINE_BYTES, PROTOCOL, PpFrame,
-    ResultFrame, Root,
+    Body, ByeFrame, EntryFrame, ErrorFrame, FastProgressFrame, Frame, Hello, MAX_LINE_BYTES,
+    PROTOCOL, PpFrame, ResultFrame, Root,
 };
 use crate::job::{Job, Mode};
 use crate::progress::{FrameStatus, ProgressState};
@@ -617,67 +617,42 @@ impl<'a> Consumer<'a> {
     }
 
     /// Parses and applies one transcript line.
+    ///
+    /// Progress frames are the overwhelming majority of a download's transcript. A numeric one
+    /// takes the typed [`FastProgressFrame`] path; anything else (other frame kinds, permissive
+    /// numeric strings/bools, malformed input) falls back to the generic [`Frame`] parser so the
+    /// error messages, defaults and acceptance rules stay identical.
     async fn accept(&mut self, line: &str, sink: &ProgressSink) -> Result<(), ProviderError> {
+        if let Some(frame) = FastProgressFrame::parse_progress(line) {
+            self.check_envelope(frame.v, frame.n, "progress")?;
+            let status = FrameStatus::parse(frame.status.as_deref());
+            self.begin_downloading(sink).await;
+            let raw = self.progress.apply_fast(&frame);
+            self.finish_progress(status, frame.msg.as_deref(), raw, sink)
+                .await;
+            return Ok(());
+        }
+
         let frame: Frame = serde_json::from_str(line).map_err(|e| {
             Self::contract(format!(
                 "the shim wrote a line that is not a frame at n={}: {e}",
                 self.expect_n
             ))
         })?;
+        let (v, n, body) = (frame.v, frame.n, frame.body);
+        let kind = body.kind();
+        self.check_envelope(v, n, kind)?;
 
-        if frame.v != PROTOCOL {
-            return Err(Self::contract(format!(
-                "frame envelope version {} is not supported (expected {PROTOCOL})",
-                frame.v
-            )));
-        }
-        if frame.n != self.expect_n {
-            return Err(Self::contract(format!(
-                "frame sequence gap: expected n={}, got n={} ({})",
-                self.expect_n,
-                frame.n,
-                frame.body.kind()
-            )));
-        }
-        self.expect_n += 1;
-
-        if self.saw_bye {
-            return Err(Self::contract(format!(
-                "the shim wrote a {} frame after bye",
-                frame.body.kind()
-            )));
-        }
-        if !self.saw_hello && !matches!(frame.body, Body::Hello(_)) {
-            return Err(Self::contract(format!(
-                "the first frame was {}, not hello",
-                frame.body.kind()
-            )));
-        }
-        if self.terminal.is_some() && !matches!(frame.body, Body::Bye(_)) {
-            return Err(Self::contract(format!(
-                "the shim wrote a {} frame after its terminator",
-                frame.body.kind()
-            )));
-        }
-
-        match frame.body {
+        match body {
             Body::Hello(hello) => self.on_hello(&hello)?,
             Body::Resolved(r) => self.root = Some(r.root),
             Body::Entry(e) => self.on_entry(&e),
             Body::Progress(p) => {
-                if !self.started_downloading {
-                    self.started_downloading = true;
-                    self.stage = Stage::Downloading;
-                    sink.stage(Stage::Downloading, None).await;
-                }
                 let status = FrameStatus::parse(p.status.as_deref());
+                self.begin_downloading(sink).await;
                 let raw = self.progress.apply(&p);
-                sink.progress(raw);
-                if status == FrameStatus::Error {
-                    // A per-stream problem is a notice, not a terminator (DESIGN §9.4).
-                    let msg = p.msg.clone().unwrap_or_else(|| "stream error".to_owned());
-                    sink.log(aulos_core::event::Level::Warn, &msg);
-                }
+                self.finish_progress(status, p.msg.as_deref(), raw, sink)
+                    .await;
             }
             Body::Pp(pp) => self.on_pp(pp, sink).await,
             Body::Artifact(a) => {
@@ -701,13 +676,70 @@ impl<'a> Consumer<'a> {
             Body::Error(e) => self.terminal = Some(Terminal::Error(e)),
             Body::Bye(b) => self.on_bye(&b),
             Body::Unknown => {
-                tracing::debug!(
-                    n = frame.n,
-                    "skipping a frame type this build does not know"
-                );
+                tracing::debug!(n, "skipping a frame type this build does not know");
             }
         }
         Ok(())
+    }
+
+    /// Checks the envelope and protocol ordering shared by the fast progress and generic paths.
+    fn check_envelope(&mut self, v: u32, n: u64, kind: &str) -> Result<(), ProviderError> {
+        if v != PROTOCOL {
+            return Err(Self::contract(format!(
+                "frame envelope version {v} is not supported (expected {PROTOCOL})"
+            )));
+        }
+        if n != self.expect_n {
+            return Err(Self::contract(format!(
+                "frame sequence gap: expected n={}, got n={n} ({kind})",
+                self.expect_n
+            )));
+        }
+        self.expect_n += 1;
+
+        if self.saw_bye {
+            return Err(Self::contract(format!(
+                "the shim wrote a {kind} frame after bye"
+            )));
+        }
+        if !self.saw_hello && kind != "hello" {
+            return Err(Self::contract(format!(
+                "the first frame was {kind}, not hello"
+            )));
+        }
+        if self.terminal.is_some() && kind != "bye" {
+            return Err(Self::contract(format!(
+                "the shim wrote a {kind} frame after its terminator"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Announces `downloading` once, before the first progress sample is forwarded.
+    async fn begin_downloading(&mut self, sink: &ProgressSink) {
+        if !self.started_downloading {
+            self.started_downloading = true;
+            self.stage = Stage::Downloading;
+            sink.stage(Stage::Downloading, None).await;
+        }
+    }
+
+    /// Forwards one normalised progress sample and its optional per-stream error notice.
+    async fn finish_progress(
+        &self,
+        status: FrameStatus,
+        msg: Option<&str>,
+        raw: aulos_core::progress::RawProgress,
+        sink: &ProgressSink,
+    ) {
+        sink.progress(raw);
+        if status == FrameStatus::Error {
+            // A per-stream problem is a notice, not a terminator (DESIGN §9.4).
+            sink.log(
+                aulos_core::event::Level::Warn,
+                msg.unwrap_or("stream error"),
+            );
+        }
     }
 
     fn on_hello(&mut self, hello: &Hello) -> Result<(), ProviderError> {

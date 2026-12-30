@@ -26,7 +26,7 @@ use serde::Serialize;
 use serde_json::Value;
 use tokio::sync::broadcast;
 
-use crate::ring::{DeltaItem, Fold, FrameBody, FrameKind, MergeCounts, Ring, RingEntry, WireFrame};
+use crate::ring::{Fold, FrameBody, FrameKind, MergeCounts, Ring, RingEntry, WireFrame};
 
 /// The WS bus depth (DESIGN §2.3). A lagging reader gets `Lagged(n)` and one fresh snapshot.
 pub const BROADCAST_CAPACITY: usize = 256;
@@ -318,6 +318,15 @@ fn encode_fold(fold: &Fold) -> Vec<Arc<WireFrame>> {
 
 /// Serialises one frame to its complete JSON text: `t`, `seq`, then the payload's own keys.
 fn encode(kind: FrameKind, seq: Seq, body: &FrameBody) -> Option<bytes::Bytes> {
+    if let FrameBody::Delta(batch) = body {
+        return match encode_delta(kind, seq, batch) {
+            Ok(bytes) => Some(bytes),
+            Err(e) => {
+                tracing::error!(%kind, %seq, error = %e, "a frame could not be serialised");
+                None
+            }
+        };
+    }
     let json = match body {
         FrameBody::Added { reason, items } => serde_json::to_string(&AddedFrame {
             t: kind,
@@ -336,12 +345,7 @@ fn encode(kind: FrameKind, seq: Seq, body: &FrameBody) -> Option<bytes::Bytes> {
             ids,
             reason: *reason,
         }),
-        FrameBody::Delta(batch) => serde_json::to_string(&DeltaFrame {
-            t: kind,
-            seq,
-            ts: batch.ts,
-            items: &batch.items,
-        }),
+        FrameBody::Delta(_) => unreachable!("delta frames take the direct encoder above"),
         FrameBody::Other { value, .. } => serde_json::to_string(&OtherFrame {
             t: kind,
             seq,
@@ -380,12 +384,36 @@ struct RemovedFrame<'a> {
     reason: RemoveReason,
 }
 
-#[derive(Serialize)]
-struct DeltaFrame<'a> {
-    t: FrameKind,
+/// Writes a `delta` frame straight into one buffer: no per-item map serializer, no `Value`.
+fn encode_delta(
+    kind: FrameKind,
     seq: Seq,
-    ts: i64,
-    items: &'a [DeltaItem],
+    batch: &crate::ring::DeltaBatch,
+) -> Result<bytes::Bytes, serde_json::Error> {
+    let mut out = Vec::with_capacity(128 + batch.items.len() * 128);
+    out.extend_from_slice(b"{\"t\":\"");
+    out.extend_from_slice(kind.as_str().as_bytes());
+    out.extend_from_slice(b"\",\"seq\":");
+    serde_json::to_writer(&mut out, &seq.0)?;
+    out.extend_from_slice(b",\"ts\":");
+    serde_json::to_writer(&mut out, &batch.ts)?;
+    out.extend_from_slice(b",\"items\":[");
+    for (index, item) in batch.items.iter().enumerate() {
+        if index != 0 {
+            out.push(b',');
+        }
+        out.extend_from_slice(b"{\"id\":");
+        serde_json::to_writer(&mut out, &item.id)?;
+        for (key, value) in &item.fields {
+            out.extend_from_slice(b",\"");
+            out.extend_from_slice(key.as_bytes());
+            out.extend_from_slice(b"\":");
+            value.write_json(&mut out)?;
+        }
+        out.push(b'}');
+    }
+    out.extend_from_slice(b"]}");
+    Ok(bytes::Bytes::from(out))
 }
 
 #[derive(Serialize)]
@@ -400,6 +428,7 @@ struct OtherFrame<'a> {
 mod tests {
     use super::*;
     use crate::aggregator::tests_support::{config, counter, view};
+    use crate::ring::DeltaItem;
     use aulos_core::Status;
 
     fn hub() -> EventHub {
@@ -439,6 +468,49 @@ mod tests {
         );
         assert!(!frame.is_empty());
         assert_eq!(frame.len(), frame.as_str().len());
+    }
+
+    #[test]
+    fn the_direct_delta_encoder_writes_the_same_json_as_serde() {
+        let hub = hub();
+        let mut rx = hub.subscribe();
+        let id = ItemId::new();
+        let mut item = DeltaItem::new(id);
+        item.fields.insert("percent", 12.5.into());
+        item.fields.insert("speed", crate::ring::DeltaValue::Null);
+        item.fields
+            .insert("msg", "line\n\"quoted\" \\ tab\t".to_owned().into());
+        let seq = hub.publish_frame(FrameBody::Delta(Arc::new(crate::ring::DeltaBatch {
+            ts: 7,
+            items: vec![item],
+        })));
+        let frame = rx.try_recv().unwrap();
+        assert_eq!(seq, Seq(11));
+        assert!(
+            frame
+                .as_str()
+                .starts_with(r#"{"t":"delta","seq":11,"ts":7,"items":[{"id":""#)
+        );
+        let got: Value = serde_json::from_str(frame.as_str()).unwrap();
+        let want = serde_json::json!({
+            "t": "delta",
+            "seq": 11,
+            "ts": 7,
+            "items": [{
+                "id": id,
+                "percent": 12.5,
+                "speed": null,
+                "msg": "line\n\"quoted\" \\ tab\t",
+            }],
+        });
+        assert_eq!(got, want);
+        assert!(
+            frame
+                .as_str()
+                .contains(r#""percent":12.5,"speed":null,"msg":"line\n\"quoted\" \\ tab\t""#),
+            "fields must stay in diff order with serde-compatible escaping: {}",
+            frame.as_str()
+        );
     }
 
     /// The whole point of the hub: one JSON encoding, N refcount sends.
@@ -601,7 +673,7 @@ mod tests {
             ts: 7,
             items: vec![{
                 let mut d = DeltaItem::new(a.id);
-                d.fields.insert("percent", Value::from(12.5));
+                d.fields.insert("percent", 12.5.into());
                 d
             }],
         })));
