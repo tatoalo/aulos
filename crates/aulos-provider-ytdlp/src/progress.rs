@@ -23,7 +23,7 @@ use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 
 use aulos_core::progress::{PhaseTag, RawProgress, integer, number};
 
-use crate::frames::ProgressFrame;
+use crate::frames::{FastProgressFrame, ProgressFrame};
 
 /// The `status` of one `progress` frame, typed.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -132,15 +132,55 @@ impl ProgressState {
         self.last_elapsed
     }
 
-    /// Maps one frame, updating the sticky state.
+    /// Maps one permissive frame, updating the sticky state.
+    ///
+    /// Byte/speed values go through [`aulos_core::progress::number`] so numeric strings and bools
+    /// from yt-dlp or a community plugin are accepted; the numeric-only shim fast path uses
+    /// [`Self::apply_fast`] and skips that coercion.
     pub fn apply(&mut self, frame: &ProgressFrame) -> RawProgress {
+        self.apply_input(ProgressInput {
+            status: frame.status.as_deref(),
+            filename: frame.filename.as_deref(),
+            tmpfilename: frame.tmpfilename.as_deref(),
+            elapsed: frame.elapsed,
+            downloaded_bytes: frame.downloaded_bytes.as_ref().and_then(number),
+            total_bytes: frame.total_bytes.as_ref().and_then(number),
+            total_bytes_estimate: frame.total_bytes_estimate.as_ref().and_then(number),
+            fragment_index: frame.fragment_index.as_ref().and_then(integer),
+            fragment_count: frame.fragment_count.as_ref().and_then(integer),
+            speed: frame.speed.as_ref().and_then(number),
+            eta: frame.eta.as_ref().and_then(integer),
+            stream: frame.stream.as_deref(),
+        })
+    }
+
+    /// Maps one numeric fast-path frame, updating the sticky state.
+    pub(crate) fn apply_fast(&mut self, frame: &FastProgressFrame) -> RawProgress {
+        self.apply_input(ProgressInput {
+            status: frame.status.as_deref(),
+            filename: frame.filename.as_deref(),
+            tmpfilename: frame.tmpfilename.as_deref(),
+            elapsed: frame.elapsed,
+            downloaded_bytes: frame.downloaded_bytes,
+            total_bytes: frame.total_bytes,
+            total_bytes_estimate: frame.total_bytes_estimate,
+            fragment_index: frame.fragment_index,
+            fragment_count: frame.fragment_count,
+            speed: frame.speed,
+            eta: frame.eta,
+            stream: frame.stream.as_deref(),
+        })
+    }
+
+    /// The shared sticky-state update + [`RawProgress`] mapping.
+    fn apply_input(&mut self, frame: ProgressInput<'_>) -> RawProgress {
         self.frames += 1;
 
-        if let Some(name) = frame.filename.as_deref().filter(|s| !s.is_empty()) {
+        if let Some(name) = frame.filename.filter(|s| !s.is_empty()) {
             self.filename = Some(name.into());
         }
         // Rule 1: only a frame that carries the key may replace the stored partial.
-        if let Some(tmp) = frame.tmpfilename.as_deref().filter(|s| !s.is_empty())
+        if let Some(tmp) = frame.tmpfilename.filter(|s| !s.is_empty())
             && self.tmpfilename.as_deref() != Some(tmp)
         {
             if !self.partials.iter().any(|p| &**p == tmp) {
@@ -152,9 +192,9 @@ impl ProgressState {
             self.last_elapsed = Some(elapsed);
         }
 
-        let status = FrameStatus::parse(frame.status.as_deref());
-        let downloaded = frame.downloaded_bytes.as_ref().and_then(number);
-        let mut total = frame.total_bytes.as_ref().and_then(number);
+        let status = FrameStatus::parse(frame.status);
+        let downloaded = frame.downloaded_bytes;
+        let mut total = frame.total_bytes;
 
         // Rule 3: the per-stream "finished" hint. The shim already equalises the byte pair when
         // yt-dlp gives it one; this covers the frames where yt-dlp reports only the counter, so
@@ -167,25 +207,41 @@ impl ProgressState {
             percent: None,
             downloaded_bytes: downloaded,
             total_bytes: total,
-            total_bytes_estimate: frame.total_bytes_estimate.as_ref().and_then(number),
-            fragment_index: frame.fragment_index.as_ref().and_then(integer),
-            fragment_count: frame.fragment_count.as_ref().and_then(integer),
-            speed: frame.speed.as_ref().and_then(number),
-            eta: frame.eta.as_ref().and_then(integer),
-            phase: phase_of(frame.stream.as_deref()),
+            total_bytes_estimate: frame.total_bytes_estimate,
+            fragment_index: frame.fragment_index,
+            fragment_count: frame.fragment_count,
+            speed: frame.speed,
+            eta: frame.eta,
+            phase: phase_of(frame.stream),
             phase_percent: None,
             // Rule 2: the leg identity, with the legacy filename hash as the fallback for a shim
             // old enough not to send `stream`.
             source_tag: source_tag(
-                frame.stream.as_deref(),
+                frame.stream,
                 frame
                     .filename
-                    .as_deref()
-                    .or(frame.tmpfilename.as_deref())
+                    .or(frame.tmpfilename)
                     .or(self.tmpfilename.as_deref()),
             ),
         }
     }
+}
+
+/// The fields [`ProgressState::apply_input`] needs, already typed.
+#[derive(Clone, Copy)]
+struct ProgressInput<'a> {
+    status: Option<&'a str>,
+    filename: Option<&'a str>,
+    tmpfilename: Option<&'a str>,
+    elapsed: Option<f64>,
+    downloaded_bytes: Option<f64>,
+    total_bytes: Option<f64>,
+    total_bytes_estimate: Option<f64>,
+    fragment_index: Option<i64>,
+    fragment_count: Option<i64>,
+    speed: Option<f64>,
+    eta: Option<i64>,
+    stream: Option<&'a str>,
 }
 
 #[cfg(test)]
@@ -196,6 +252,34 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::frames::{Body, Frame};
+
+    #[test]
+    fn the_typed_fast_path_matches_the_permissive_mapping() {
+        let line = r#"{"v":1,"t":"progress","n":3,"ts":1772668801.9,"status":"downloading","filename":null,"tmpfilename":"/downloads/Rick.mp4.part","downloaded_bytes":262144,"total_bytes":null,"total_bytes_estimate":58720256,"fragment_index":3,"fragment_count":200,"speed":1310720.0,"eta":44,"elapsed":0.3,"stream":"video"}"#;
+        let fast =
+            FastProgressFrame::parse_progress(line).expect("numeric progress takes the fast path");
+        let frame: Frame = serde_json::from_str(line).expect("frame parses");
+        let Body::Progress(slow) = frame.body else {
+            panic!("expected progress")
+        };
+
+        let mut fast_state = ProgressState::new();
+        let mut slow_state = ProgressState::new();
+        assert_eq!(fast_state.apply_fast(&fast), slow_state.apply(&slow));
+        assert_eq!(fast_state.partials(), slow_state.partials());
+        assert_eq!(fast_state.filename(), slow_state.filename());
+        assert_eq!(fast_state.tmpfilename(), slow_state.tmpfilename());
+        assert_eq!(fast_state.frames(), slow_state.frames());
+        assert_eq!(fast_state.last_elapsed(), slow_state.last_elapsed());
+
+        // A numeric string needs the permissive Value coercion, so it must fall back.
+        let stringly =
+            r#"{"v":1,"t":"progress","n":2,"downloaded_bytes":"250.5","total_bytes":true}"#;
+        assert!(FastProgressFrame::parse_progress(stringly).is_none());
+        let other_kind = r#"{"v":1,"t":"bye","n":2}"#;
+        assert!(FastProgressFrame::parse_progress(other_kind).is_none());
+    }
 
     fn frame(json: serde_json::Value) -> ProgressFrame {
         serde_json::from_value(json).expect("frame")

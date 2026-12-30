@@ -572,7 +572,10 @@ impl ClientState {
                         continue;
                     };
                     for (key, value) in &patch.fields {
-                        row.insert((*key).to_owned(), value.clone());
+                        row.insert(
+                            key.to_owned(),
+                            serde_json::to_value(value).expect("a DeltaValue serialises"),
+                        );
                     }
                 }
             }
@@ -652,7 +655,7 @@ proptest! {
                     let mut patch = DeltaItem::new(ids[*i]);
                     patch.fields.insert("percent", (*percent).into());
                     if *with_msg {
-                        patch.fields.insert("msg", Value::from(format!("step {n}")));
+                        patch.fields.insert("msg", format!("step {n}").into());
                     }
                     FrameBody::Delta(Arc::new(DeltaBatch { ts: 0, items: vec![patch] }))
                 }

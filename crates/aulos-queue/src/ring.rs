@@ -26,10 +26,11 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use aulos_core::{AddReason, ItemId, ItemView, RemoveReason, Seq};
+use aulos_core::{AddReason, FileRef, ItemId, ItemView, RemoveReason, Seq, SourceRef, WireError};
 use indexmap::{IndexMap, IndexSet};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use smallvec::SmallVec;
 
 /// Every frame type PROTOCOL §5.2 defines, as the `t` field.
 ///
@@ -163,17 +164,216 @@ impl WireFrame {
     }
 }
 
-/// One item's changed fields, in `ItemView::FIELDS` order, `id` first.
+/// One changed wire field's value, stored in the shape the encoder needs.
 ///
-/// The map is what the diff of DESIGN §15.1 writes into and what a merge folds: per `(id, field)`
-/// the last value wins.
+/// This replaces a `serde_json::Value` tree. The diff of DESIGN §15.1 used to convert every
+/// changed field into a `Value` and then re-walk it during frame serialisation; here a number is
+/// copied as a number, a string is a refcount bump, and only the rare nested fields (`error`,
+/// `source`) allocate. The representation stays structured so a replay fold can still merge per
+/// `(id, field)` with last-value-wins semantics.
+#[derive(Clone, PartialEq, Debug)]
+pub enum DeltaValue {
+    /// JSON `null` (a field cleared, not an absent key).
+    Null,
+    /// JSON boolean.
+    Bool(bool),
+    /// JSON signed integer.
+    I64(i64),
+    /// JSON unsigned integer.
+    U64(u64),
+    /// JSON float; non-finite values serialise as `null`, as `serde_json` does.
+    F64(f64),
+    /// A borrowed static string (enums such as `kind`, `status`, `phase`).
+    Static(&'static str),
+    /// A shared string (`Arc<str>`), cloned without copying the bytes.
+    Str(Arc<str>),
+    /// A ULID identifier (`id`, `group_id`).
+    Id(ItemId),
+    /// A structured error. Boxed so the common numeric variants keep [`DeltaValue`] small.
+    Error(Box<WireError>),
+    /// Item attribution. Boxed for the same reason as [`Self::Error`].
+    Source(Box<SourceRef>),
+    /// Chapter or subtitle file references (`Arc<[FileRef]>`, cloned by refcount).
+    Files(Arc<[FileRef]>),
+}
+
+impl Serialize for DeltaValue {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Null => s.serialize_unit(),
+            Self::Bool(v) => s.serialize_bool(*v),
+            Self::I64(v) => s.serialize_i64(*v),
+            Self::U64(v) => s.serialize_u64(*v),
+            Self::F64(v) => s.serialize_f64(*v),
+            Self::Static(v) => s.serialize_str(v),
+            Self::Str(v) => s.serialize_str(v),
+            Self::Id(v) => v.serialize(s),
+            Self::Error(v) => v.serialize(s),
+            Self::Source(v) => v.serialize(s),
+            Self::Files(v) => v.serialize(s),
+        }
+    }
+}
+
+impl DeltaValue {
+    /// Appends this value's JSON encoding to `out` without building a `serde_json::Value`.
+    pub(crate) fn write_json(&self, out: &mut Vec<u8>) -> Result<(), serde_json::Error> {
+        match self {
+            Self::Null => {
+                out.extend_from_slice(b"null");
+                Ok(())
+            }
+            Self::Bool(v) => {
+                out.extend_from_slice(if *v { b"true" } else { b"false" });
+                Ok(())
+            }
+            Self::I64(v) => serde_json::to_writer(out, v),
+            Self::U64(v) => serde_json::to_writer(out, v),
+            Self::F64(v) => serde_json::to_writer(out, v),
+            Self::Static(v) => serde_json::to_writer(out, v),
+            Self::Str(v) => serde_json::to_writer(out, &**v),
+            Self::Id(v) => serde_json::to_writer(out, v),
+            Self::Error(v) => serde_json::to_writer(out, v),
+            Self::Source(v) => serde_json::to_writer(out, v),
+            Self::Files(v) => serde_json::to_writer(out, v),
+        }
+    }
+}
+
+impl From<bool> for DeltaValue {
+    fn from(v: bool) -> Self {
+        Self::Bool(v)
+    }
+}
+
+impl From<i64> for DeltaValue {
+    fn from(v: i64) -> Self {
+        Self::I64(v)
+    }
+}
+
+impl From<u64> for DeltaValue {
+    fn from(v: u64) -> Self {
+        Self::U64(v)
+    }
+}
+
+impl From<f64> for DeltaValue {
+    fn from(v: f64) -> Self {
+        Self::F64(v)
+    }
+}
+
+impl From<&'static str> for DeltaValue {
+    fn from(v: &'static str) -> Self {
+        Self::Static(v)
+    }
+}
+
+impl From<String> for DeltaValue {
+    fn from(v: String) -> Self {
+        Self::Str(v.into())
+    }
+}
+
+/// One item's changed fields, in `ItemView::FIELDS` order.
+///
+/// A small ordered vector rather than an `IndexMap`: a patch almost always carries fewer than a
+/// dozen fields, so a linear scan beats hashing and preserves insertion order (an updated key
+/// keeps its position, a new key is appended). The diff of DESIGN §15.1 writes into it and a
+/// replay merge folds it per `(id, field)`, last value wins.
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct DeltaFields(SmallVec<[(&'static str, DeltaValue); 6]>);
+
+impl DeltaFields {
+    /// An empty field list. Six fields fit inline, which covers the ordinary numeric/progress
+    /// patch without a heap allocation; a wider patch spills to the heap like a `Vec`.
+    #[must_use]
+    pub fn new() -> Self {
+        Self(SmallVec::new())
+    }
+
+    /// How many changed fields the patch carries.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Whether the patch carries no changed fields.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Inserts or replaces one field, keeping an existing key's position.
+    pub fn insert(&mut self, key: &'static str, value: DeltaValue) {
+        if let Some((_, slot)) = self.0.iter_mut().find(|(existing, _)| *existing == key) {
+            *slot = value;
+        } else {
+            self.0.push((key, value));
+        }
+    }
+
+    /// Borrows one field's value.
+    #[must_use]
+    pub fn get(&self, key: &str) -> Option<&DeltaValue> {
+        self.0
+            .iter()
+            .find(|(existing, _)| *existing == key)
+            .map(|(_, value)| value)
+    }
+
+    /// Whether the patch carries `key`.
+    #[must_use]
+    pub fn contains_key(&self, key: &str) -> bool {
+        self.get(key).is_some()
+    }
+
+    /// The changed fields in order.
+    pub fn iter(&self) -> impl Iterator<Item = (&'static str, &DeltaValue)> + '_ {
+        self.0.iter().map(|(key, value)| (*key, value))
+    }
+
+    /// The changed field names in order.
+    pub fn keys(&self) -> impl Iterator<Item = &'static str> + '_ {
+        self.0.iter().map(|(key, _)| *key)
+    }
+}
+
+impl<'a> IntoIterator for &'a DeltaFields {
+    type Item = (&'static str, &'a DeltaValue);
+    type IntoIter = std::iter::Map<
+        std::slice::Iter<'a, (&'static str, DeltaValue)>,
+        fn(&'a (&'static str, DeltaValue)) -> (&'static str, &'a DeltaValue),
+    >;
+
+    fn into_iter(self) -> Self::IntoIter {
+        fn project<'a>(entry: &'a (&'static str, DeltaValue)) -> (&'static str, &'a DeltaValue) {
+            (entry.0, &entry.1)
+        }
+        self.0.as_slice().iter().map(project)
+    }
+}
+
+impl std::ops::Index<&str> for DeltaFields {
+    type Output = DeltaValue;
+
+    fn index(&self, key: &str) -> &Self::Output {
+        match self.get(key) {
+            Some(value) => value,
+            None => panic!("DeltaFields key must be present"),
+        }
+    }
+}
+
+/// One item's changed fields, in `ItemView::FIELDS` order, `id` first.
 #[derive(Clone, PartialEq, Debug)]
 pub struct DeltaItem {
     /// Which record. Always serialised, always first.
     pub id: ItemId,
     /// The fields that differed from `last_sent`. An absent key means unchanged; a `null` value
     /// means the field changed **to** null (PROTOCOL §5.4).
-    pub fields: IndexMap<&'static str, Value>,
+    pub fields: DeltaFields,
 }
 
 impl DeltaItem {
@@ -182,7 +382,7 @@ impl DeltaItem {
     pub fn new(id: ItemId) -> Self {
         Self {
             id,
-            fields: IndexMap::new(),
+            fields: DeltaFields::new(),
         }
     }
 
@@ -429,7 +629,7 @@ impl Ring {
         let mut add_reason: Option<AddReason> = None;
         let mut completed: IndexMap<ItemId, Arc<ItemView>> = IndexMap::new();
         let mut removed: IndexMap<RemoveReason, IndexSet<ItemId>> = IndexMap::new();
-        let mut delta: IndexMap<ItemId, IndexMap<&'static str, Value>> = IndexMap::new();
+        let mut delta: IndexMap<ItemId, DeltaFields> = IndexMap::new();
         let mut others: Vec<(FrameKind, Value)> = Vec::new();
         let mut to = since;
 
@@ -469,7 +669,7 @@ impl Ring {
                         }
                         let slot = delta.entry(item.id).or_default();
                         for (key, value) in &item.fields {
-                            slot.insert(*key, value.clone());
+                            slot.insert(key, value.clone());
                         }
                     }
                 }
@@ -567,10 +767,10 @@ mod tests {
         }
     }
 
-    fn delta(seq: u64, id: ItemId, fields: &[(&'static str, Value)]) -> RingEntry {
+    fn delta(seq: u64, id: ItemId, fields: &[(&'static str, DeltaValue)]) -> RingEntry {
         let mut item = DeltaItem::new(id);
         for (k, v) in fields {
-            item.fields.insert(*k, v.clone());
+            item.fields.insert(k, v.clone());
         }
         frame(
             seq,
@@ -602,8 +802,8 @@ mod tests {
     fn a_delta_item_serialises_id_first_then_its_fields_in_order() {
         let id = ItemId::new();
         let mut item = DeltaItem::new(id);
-        item.fields.insert("percent", Value::from(43.9));
-        item.fields.insert("speed", Value::Null);
+        item.fields.insert("percent", 43.9.into());
+        item.fields.insert("speed", DeltaValue::Null);
         assert!(!item.is_empty());
         let json = serde_json::to_string(&item).unwrap();
         assert_eq!(
@@ -655,24 +855,24 @@ mod tests {
         ring.push(delta(
             1,
             id,
-            &[("percent", 10.0.into()), ("eta", 90.into())],
+            &[("percent", 10.0.into()), ("eta", 90i64.into())],
         ));
         ring.push(delta(2, id, &[("percent", 20.0.into())]));
         ring.push(delta(
             3,
             id,
-            &[("percent", 30.0.into()), ("speed", Value::Null)],
+            &[("percent", 30.0.into()), ("speed", DeltaValue::Null)],
         ));
         let fold = ring.merge_after(Seq(0));
         assert_eq!(fold.from, Seq(0));
         assert_eq!(fold.to, Seq(3));
         assert_eq!(fold.delta.len(), 1);
         let fields = &fold.delta[0].fields;
-        assert_eq!(fields["percent"], Value::from(30.0));
-        assert_eq!(fields["eta"], Value::from(90), "an untouched key survives");
+        assert_eq!(fields["percent"], 30.0.into());
+        assert_eq!(fields["eta"], 90i64.into(), "an untouched key survives");
         assert_eq!(
             fields["speed"],
-            Value::Null,
+            DeltaValue::Null,
             "null is a value, not an absence"
         );
         assert_eq!(fold.counts.delta_items, 1);
@@ -724,11 +924,11 @@ mod tests {
         assert!(fold.delta.is_empty(), "the full object won");
 
         // A hook's `set_size` writeback lands after the terminal frame and must not be lost.
-        ring.push(delta(3, v.id, &[("size", 4_096.into())]));
+        ring.push(delta(3, v.id, &[("size", 4_096u64.into())]));
         let fold = ring.merge_after(Seq(0));
         assert_eq!(fold.completed.len(), 1);
         assert_eq!(fold.delta.len(), 1);
-        assert_eq!(fold.delta[0].fields["size"], Value::from(4_096));
+        assert_eq!(fold.delta[0].fields["size"], 4_096u64.into());
     }
 
     /// The fold's ordering rule in both directions, which is what makes it equal to a replay: for

@@ -266,6 +266,69 @@ pub struct ProgressFrame {
     pub stream: Option<String>,
 }
 
+/// The fast-path tag: only `progress` frames take it.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum FastTag {
+    Progress,
+    #[serde(other)]
+    Other,
+}
+
+/// Numeric-only `progress` line, decoded without the generic frame model's `flatten` +
+/// internally-tagged enum indirection.
+///
+/// `Frame` keeps `Body::Progress(Box<ProgressFrame>)` and `Option<Value>` byte fields because the
+/// shim may emit numeric strings or bools. The common shim output is a plain numeric progress
+/// object, so [`Self::parse_progress`] tries this typed shape first; any type mismatch or
+/// non-progress `t` falls back to the permissive [`Frame`] parser in the consumer. Unknown fields
+/// and absent optional fields behave like `Frame`.
+#[derive(Debug, Deserialize)]
+pub(crate) struct FastProgressFrame {
+    #[serde(default = "protocol_version")]
+    pub(crate) v: u32,
+    #[serde(default)]
+    pub(crate) n: u64,
+    #[serde(default, rename = "ts")]
+    pub(crate) _ts: f64,
+    t: FastTag,
+    #[serde(default)]
+    pub(crate) status: Option<String>,
+    #[serde(default)]
+    pub(crate) filename: Option<String>,
+    #[serde(default)]
+    pub(crate) tmpfilename: Option<String>,
+    #[serde(default)]
+    pub(crate) downloaded_bytes: Option<f64>,
+    #[serde(default)]
+    pub(crate) total_bytes: Option<f64>,
+    #[serde(default)]
+    pub(crate) total_bytes_estimate: Option<f64>,
+    #[serde(default)]
+    pub(crate) fragment_index: Option<i64>,
+    #[serde(default)]
+    pub(crate) fragment_count: Option<i64>,
+    #[serde(default)]
+    pub(crate) speed: Option<f64>,
+    #[serde(default)]
+    pub(crate) eta: Option<i64>,
+    #[serde(default)]
+    pub(crate) msg: Option<String>,
+    #[serde(default)]
+    pub(crate) elapsed: Option<f64>,
+    #[serde(default)]
+    pub(crate) stream: Option<String>,
+}
+
+impl FastProgressFrame {
+    /// Parses a numeric `progress` line, or returns `None` so the caller can use the permissive
+    /// parser (wrong field types, another frame kind, or malformed JSON).
+    pub(crate) fn parse_progress(line: &str) -> Option<Self> {
+        let frame: Self = serde_json::from_str(line).ok()?;
+        matches!(frame.t, FastTag::Progress).then_some(frame)
+    }
+}
+
 /// The `pp` frame (DESIGN §9.5).
 #[derive(Clone, Debug, Deserialize)]
 pub struct PpFrame {

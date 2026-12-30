@@ -51,11 +51,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use aulos_core::{
-    AddReason, Clock, ComponentStatus, Config, DomainEvent, EventInbox, GroupId, HealthView,
-    ItemId, ItemView, Kind, Normalizer, ProgressCell, RemoveReason, Status,
+    AddReason, Clock, ComponentStatus, Config, DomainEvent, EventInbox, FileRef, GroupId,
+    HealthView, ItemId, ItemView, Kind, Normalizer, PhaseTag, ProgressCell, RemoveReason,
+    SourceRef, Status, WireError,
 };
 use aulos_provider::ProgressMsg;
-use indexmap::{IndexMap, IndexSet};
+use indexmap::IndexSet;
 use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -65,7 +66,9 @@ use crate::cmd::EngineHandle;
 use crate::groups::{DRIFT_RECOMPUTE_MS, GroupAcc};
 use crate::hub::EventHub;
 use crate::publish::{Published, StateView, StatusCounts, Truncated};
-use crate::ring::{DeltaBatch, DeltaItem, FrameBody, FrameKind, REASON_ORDER};
+use crate::ring::{
+    DeltaBatch, DeltaFields, DeltaItem, DeltaValue, FrameBody, FrameKind, REASON_ORDER,
+};
 
 /// How many messages one wake drains, per DESIGN §15.1. Bounded so a hot inbox can never starve the
 /// tick or the urgent deadline — which is precisely the 500-item-playlist path.
@@ -109,14 +112,135 @@ macro_rules! diff_one {
     }};
     ($class:ident, $name:ident, $old:expr, $new:expr, $out:expr) => {{
         if $old.$name != $new.$name {
-            $out.insert(
-                stringify!($name),
-                // `ItemView`'s fields are plain data and `serde_json` maps a non-finite float to
-                // `null` rather than failing, so the fallback is unreachable in practice.
-                serde_json::to_value(&$new.$name).unwrap_or(Value::Null),
-            );
+            $out.insert(stringify!($name), $new.$name.delta_value());
         }
     }};
+}
+
+/// Projects one changed `ItemView` field into its compact [`DeltaValue`] without a JSON tree.
+///
+/// Implemented per concrete field type so the diff never builds a `serde_json::Value` on the hot
+/// path: numbers are copied, strings and file lists are refcount bumps, and only `error`/`source`
+/// clone a boxed value.
+trait ToDeltaValue {
+    fn delta_value(&self) -> DeltaValue;
+}
+
+impl ToDeltaValue for Kind {
+    fn delta_value(&self) -> DeltaValue {
+        DeltaValue::Static(self.as_str())
+    }
+}
+
+impl ToDeltaValue for Status {
+    fn delta_value(&self) -> DeltaValue {
+        DeltaValue::Static(self.as_str())
+    }
+}
+
+impl ToDeltaValue for PhaseTag {
+    fn delta_value(&self) -> DeltaValue {
+        DeltaValue::Static(self.as_str())
+    }
+}
+
+impl ToDeltaValue for bool {
+    fn delta_value(&self) -> DeltaValue {
+        DeltaValue::Bool(*self)
+    }
+}
+
+impl ToDeltaValue for u16 {
+    fn delta_value(&self) -> DeltaValue {
+        DeltaValue::U64(u64::from(*self))
+    }
+}
+
+impl ToDeltaValue for i64 {
+    fn delta_value(&self) -> DeltaValue {
+        DeltaValue::I64(*self)
+    }
+}
+
+impl ToDeltaValue for f64 {
+    fn delta_value(&self) -> DeltaValue {
+        DeltaValue::F64(*self)
+    }
+}
+
+impl ToDeltaValue for Arc<str> {
+    fn delta_value(&self) -> DeltaValue {
+        DeltaValue::Str(Arc::clone(self))
+    }
+}
+
+impl ToDeltaValue for Arc<[FileRef]> {
+    fn delta_value(&self) -> DeltaValue {
+        DeltaValue::Files(Arc::clone(self))
+    }
+}
+
+impl ToDeltaValue for SourceRef {
+    fn delta_value(&self) -> DeltaValue {
+        DeltaValue::Source(Box::new(self.clone()))
+    }
+}
+
+impl ToDeltaValue for Option<ItemId> {
+    fn delta_value(&self) -> DeltaValue {
+        self.map_or(DeltaValue::Null, DeltaValue::Id)
+    }
+}
+
+impl ToDeltaValue for Option<u32> {
+    fn delta_value(&self) -> DeltaValue {
+        self.map_or(DeltaValue::Null, |v| DeltaValue::U64(u64::from(v)))
+    }
+}
+
+impl ToDeltaValue for Option<u64> {
+    fn delta_value(&self) -> DeltaValue {
+        self.map_or(DeltaValue::Null, DeltaValue::U64)
+    }
+}
+
+impl ToDeltaValue for Option<i64> {
+    fn delta_value(&self) -> DeltaValue {
+        self.map_or(DeltaValue::Null, DeltaValue::I64)
+    }
+}
+
+impl ToDeltaValue for Option<f64> {
+    fn delta_value(&self) -> DeltaValue {
+        self.map_or(DeltaValue::Null, DeltaValue::F64)
+    }
+}
+
+impl ToDeltaValue for Option<bool> {
+    fn delta_value(&self) -> DeltaValue {
+        self.map_or(DeltaValue::Null, DeltaValue::Bool)
+    }
+}
+
+impl ToDeltaValue for Option<PhaseTag> {
+    fn delta_value(&self) -> DeltaValue {
+        self.map_or(DeltaValue::Null, |phase| DeltaValue::Static(phase.as_str()))
+    }
+}
+
+impl ToDeltaValue for Option<Arc<str>> {
+    fn delta_value(&self) -> DeltaValue {
+        self.as_ref()
+            .map_or(DeltaValue::Null, |value| DeltaValue::Str(Arc::clone(value)))
+    }
+}
+
+impl ToDeltaValue for Option<WireError> {
+    fn delta_value(&self) -> DeltaValue {
+        self.as_ref().map_or(DeltaValue::Null, |error| {
+            DeltaValue::Error(Box::new(error.clone()))
+        })
+    }
 }
 
 /// Whether one field's change makes the flush urgent: everything but the nine numeric progress
@@ -144,7 +268,7 @@ macro_rules! item_view_diff {
         /// [`ItemView::FIELDS`]; the declared length makes a forgotten field a compile error.
         pub const DIFF_FIELDS: [&str; ItemView::FIELDS.len()] = [ $( stringify!($name) ),+ ];
 
-        fn write_diff(old: &ItemView, new: &ItemView, out: &mut IndexMap<&'static str, Value>) {
+        fn write_diff(old: &ItemView, new: &ItemView, out: &mut DeltaFields) {
             $( diff_one!($class, $name, old, new, out); )+
         }
 
@@ -1485,7 +1609,10 @@ mod tests {
             other => panic!("an ItemView must serialise to an object, got {other:?}"),
         };
         for (key, value) in &patch.fields {
-            object.insert((*key).to_owned(), value.clone());
+            object.insert(
+                key.to_owned(),
+                serde_json::to_value(value).expect("a DeltaValue serialises"),
+            );
         }
         Value::Object(object)
     }
@@ -1516,7 +1643,7 @@ mod tests {
             let mut next = (*base).clone();
             mutate(&mut next, 5);
             let patch = diff(&base, &next);
-            let keys: Vec<&str> = patch.fields.keys().copied().collect();
+            let keys: Vec<&str> = patch.fields.keys().collect();
             assert_eq!(keys, vec![*name], "mutating {name}");
             assert_eq!(patch.id, base.id, "id is always the key");
             assert_eq!(
@@ -1557,7 +1684,11 @@ mod tests {
         after.speed = None;
         let patch = diff(&before, &after);
         assert_eq!(patch.fields.len(), 1);
-        assert_eq!(patch.fields["speed"], Value::Null, "cleared, not absent");
+        assert_eq!(
+            patch.fields["speed"],
+            DeltaValue::Null,
+            "cleared, not absent"
+        );
         assert!(!patch.fields.contains_key("eta"), "eta did not change");
         assert_eq!(
             serde_json::to_string(&patch).unwrap(),
@@ -1606,7 +1737,7 @@ mod tests {
                 );
             }
             for key in patch.fields.keys() {
-                prop_assert!(ItemView::FIELDS.contains(key));
+                prop_assert!(ItemView::FIELDS.contains(&key));
             }
         }
     }
